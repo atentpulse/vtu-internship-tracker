@@ -10,7 +10,7 @@ To stay well below the portal's verified **`300` requests / `60`-second** rate l
 
 With `POLL_INTERVAL_SECONDS=300`, `MAX_REQUESTS_PER_RUN=25`, `INCREMENTAL_PAGES_PER_CHECK=3`, `RECONCILE_EVERY_N_RUNS=1`, `RECONCILE_PAGES_PER_RUN=15`, and `PRIORITIZE_COMPANY_RECONCILIATION=true`:
 
-1. **Phase A1 — Companies Incremental (`3` requests):** Fetches pages `1–3` of `companies`. If an existing company clears scrutiny (`true -> false`), the tracker immediately inspects SQLite and fetches `GET .../internships?company_id={id}` (if spare cycle budget remains) to send one consolidated alert and mark included internships as notified.
+1. **Phase A1 — Companies Incremental (`3` requests):** Fetches pages `1–3` of `companies`. If an existing company restores eligibility (scrutiny clears, status becomes Published, applications re-enable), the tracker inspects SQLite and fetches bounded `GET .../internships?company_id={id}` within the request cap. Pending eligible periods are shared across paths and delivered after scanning.
 2. **Phase A2 — Internships Incremental (`6` requests):** Fetches pages `1–3` of `internship_type=Free` and pages `1–3` of `internship_type=Stipend`.
 3. **Phase B — Weighted Rolling Reconciliation (`15` requests):** Allocates remaining budget proportionally with a `3x` weight on `companies`:
    - `Companies`: **`12` older pages** per cycle (`pages 4..74`)
@@ -18,7 +18,11 @@ With `POLL_INTERVAL_SECONDS=300`, `MAX_REQUESTS_PER_RUN=25`, `INCREMENTAL_PAGES_
    - `Stipend internships`: **`1` older page** per cycle (`pages 4..16`)
 4. **Cursor Safety:** Each feed's `reconcile_cursor` is advanced in SQLite **after each page completes**, so a cycle interrupted by `Ctrl+C`, `RateLimitError`, or `RequestBudgetExceeded` resumes on the exact next page with zero skipped pages.
 
-**Observed normal cycle performance:** `24` requests executed sequentially in **`54` seconds** (8% of a single 1-minute rate-limit window, leaving ~4 minutes idle between cycles).
+**Legacy observed normal cycle performance:** `24` requests executed sequentially in **`54` seconds**. The updated scheduler targets **300 seconds start-to-start** (about 246 seconds idle after a 54-second cycle), rather than a 300-second post-completion sleep. This is tested offline, not yet deployed. Retries count toward the request cap; longer Retry-After extends the wait.
+
+Late wakes and execution overruns never cause catch-up bursts. Expected/actual start, monotonic execution duration and scheduling drift are persisted in `cycle_timing`. Wall/monotonic divergence and >10-second delays are logged as possible interruption or clock adjustments, not a definitive sleep diagnosis.
+
+The normal page schedule also accumulates conservative full-sweep freshness evidence. Pagination changes reset incomplete coverage; two stable complete sweeps without a sighting flag a suspect cached listing, never unavailable. Actual observations clear suspicion without additional requests.
 
 ---
 

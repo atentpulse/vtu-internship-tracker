@@ -30,10 +30,9 @@ Immutable record of every detected change—including changes suppressed from Te
 ### 5. `notifications`
 Tracks Telegram alert delivery and enforces cross-trigger deduplication.
 - **Primary Key:** `id` (`INTEGER AUTOINCREMENT`), **Unique Key:** `dedupe_key`, **Foreign Key:** `event_id -> change_events(id)`
-- **Columns:** `dedupe_key`, `event_id`, `channel`, `status` (`sent` | `failed` | `skipped`), `message_text`, `error_message`, `sent_at`.
+- **Columns:** `dedupe_key`, `event_id`, `channel`, `status` (`sent` | `failed` | `skipped` | `uncertain`), `message_text`, `error_message`, `sent_at`.
 - **Cross-trigger deduplication keys:**
-  - `internship_eligible:{internship_id}` prevents sending both a consolidated company-clearance alert and a separate `NEW_INTERNSHIP` / `INTERNSHIP_BECAME_ELIGIBLE` alert for the same listing.
-  - `company:{company_id}:scrutiny_cleared:{sha256_prefix}` prevents duplicate consolidated alerts.
+  - `internship_eligible:{internship_id}:period:{n}` identifies exactly one observed continuous eligible period, regardless of trigger. Multiple items in a consolidated message receive individual receipts atomically. The legacy keys remain as immutable historical receipts and are used only during quiet seeding.
 
 ### 6. `portal_state`
 Key-value JSON store for persistent checkpoints and verified discovery metadata.
@@ -41,6 +40,14 @@ Key-value JSON store for persistent checkpoints and verified discovery metadata.
 - **Stored keys:** `baseline_completed`, `baseline_*_done`, `baseline_*_next_page`, `*_listing_order`, `*_last_known_total_pages`, `*_reconcile_cursor`.
 
 ---
+
+## Additive reliability migration
+
+- `internship_eligibility`: primary key `internship_id`; latest `period`, `eligible`, exclusion `reason`, `delivery` (`closed`, `suppressed`, `pending`, `sending`, `sent`, `uncertain`), `event_id`, `company_group_id`, `updated_at`. The `eligibility_periods_initialized` state marker makes baseline-compatible migration idempotent.
+- `cycle_timing`: `run_id` references `monitoring_runs`; expected and actual UTC start timestamps, monotonic drift, wall drift, monotonic execution duration.
+- `feed_coverage`: per feed pagination fingerprint, pages observed, seen IDs, sweep start and completed sweep count.
+- `internship_freshness`: per internship/feed missed complete sweep count and last missing time. Two misses are diagnostic suspicion; actual sightings clear the record. No deletion or unavailable status.
+- The original tables/receipts/cursors are retained. SQLite `status` uses a read-only connection and does not migrate the live database. Run `migrate --confirm-stopped` **only after stopping the old tracker and making a verified backup**. See [deployment procedure](RELIABILITY_DEPLOYMENT.md).
 
 ## Verified Company-Internship Linking (`get_status_breakdown`, `get_company_for_internship`)
 

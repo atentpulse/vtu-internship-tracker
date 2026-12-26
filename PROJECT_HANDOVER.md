@@ -1,5 +1,13 @@
 # Project Handover — VTU Internship Tracker
 
+## Reliability upgrade — approval pending
+
+- The new implementation is verified offline, **not deployed**. The old monitor continues running with the original schema.
+- See [Reliability Upgrade — Deployment and Rollback](docs/RELIABILITY_DEPLOYMENT.md) before stopping or migrating anything.
+- All 76 tests pass, including the original 42. Isolated migration of a read-only SQLite backup preserved 1,048 internships, 1,332 companies, 26 runs, 2,389 change events and all 3 receipts; seeded 440 suppressed and 608 closed periods; no alerts.
+- Target after approval: five-minute start-to-start polls, period-aware reopening deduplication, company dependency restoration, durable pending/uncertain delivery state, and conservative stale-record evidence.
+- Git baseline before this upgrade: `51c09be`. The workspace denied `.git/index.lock` creation; verified source changes are present but must be committed by the owner before deployment. No tag or push was performed.
+
 ## Current Operational State
 
 - **Mode:** Unauthenticated read-only public API monitoring (`VTU_AUTH_MODE=public`)
@@ -22,13 +30,13 @@ cd path\to\vtu-internship-tracker
   ```powershell
   .\.venv\Scripts\python.exe -m vtu_tracker status
   ```
-- **Start continuous 5-minute monitoring (only run one instance):**
+- **Start continuous monitoring only when the prior tracker is stopped and any required migration is complete:**
   ```powershell
   .\.venv\Scripts\python.exe -m vtu_tracker run
   ```
 - **Stop monitoring gracefully:**
   Press `Ctrl+C` once in the active terminal and wait for `Monitoring loop stopped cleanly.`
-- **Verify Telegram bot connectivity:**
+- **Verify Telegram bot connectivity (manual only, not part of reliability migration):**
   ```powershell
   .\.venv\Scripts\python.exe -m vtu_tracker test-telegram
   ```

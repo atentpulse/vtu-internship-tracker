@@ -4,6 +4,16 @@ All notable milestones implemented for the VTU Internship Tracker MVP are docume
 
 ## [Unreleased]
 
+### Reliability upgrade — prepared, not deployed (26 December 2026)
+
+- Replaced permanent internship-level deduplication with persisted numbered eligibility periods, transactional event/snapshot state and pending delivery; retry explicit failures, quarantine ambiguous delivery.
+- Added effective eligibility restoration for company publication/application/scrutiny and internship deadline/type/fee changes; preserve baseline and suppress generic changes.
+- Added monotonic 300-second start-to-start scheduling, drift/duration records, persisted Retry-After, request-attempt cap and singleton CLI lock.
+- Added conservative stable full-sweep freshness tracking without deletion or extra polling.
+- Added offline `migrate`, read-only `status`, deployment/rollback guide, and 34 regression tests (76 passing total). Production-copy migration verified zero alerts and intact original records.
+
+### Original MVP (historical)
+
 ### Added
 - Public unauthenticated API client (`urllib.request`) supporting `internship_type=Free`, `internship_type=Stipend`, `companies`, and `?company_id=` scoped queries (`VTU_AUTH_MODE=public`).
 - SQLite persistence (`companies`, `internships`, `monitoring_runs`, `change_events`, `notifications`, `portal_state`) in WAL mode with verified company-internship linking (`get_status_breakdown`, `get_company_for_internship`, `get_internships_for_company`).
