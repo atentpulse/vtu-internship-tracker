@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -108,6 +109,44 @@ CREATE TABLE IF NOT EXISTS portal_state (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS internship_eligibility (
+    internship_id INTEGER PRIMARY KEY,
+    period INTEGER NOT NULL,
+    eligible INTEGER NOT NULL,
+    reason TEXT,
+    delivery TEXT NOT NULL,
+    event_id INTEGER REFERENCES change_events(id),
+    company_group_id INTEGER,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eligibility_delivery ON internship_eligibility(delivery);
+
+CREATE TABLE IF NOT EXISTS cycle_timing (
+    run_id INTEGER PRIMARY KEY REFERENCES monitoring_runs(id),
+    expected_start_at TEXT NOT NULL,
+    actual_start_at TEXT NOT NULL,
+    drift_seconds REAL NOT NULL,
+    wall_clock_drift_seconds REAL NOT NULL,
+    execution_seconds REAL
+);
+
+CREATE TABLE IF NOT EXISTS feed_coverage (
+    feed_key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    pages_json TEXT NOT NULL,
+    seen_ids_json TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_sweeps INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS internship_freshness (
+    internship_id INTEGER NOT NULL,
+    feed_key TEXT NOT NULL,
+    missed_sweeps INTEGER NOT NULL DEFAULT 0,
+    last_missing_at TEXT,
+    PRIMARY KEY(internship_id, feed_key)
+);
 """
 
 
@@ -126,16 +165,44 @@ def _int_to_bool(value: Optional[int]) -> Optional[bool]:
 class Database:
     """Thread-safe / single-process SQLite store for VTU monitoring state."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, readonly: bool = False) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        if readonly:
+            self._conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
+            self._conn.execute("PRAGMA query_only=ON")
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self._conn.row_factory = sqlite3.Row
-        self.init_schema()
+        self._transaction_depth = 0
+        if not readonly:
+            self.init_schema()
 
     def init_schema(self) -> None:
         self._conn.executescript(SCHEMA_SQL)
         self._conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Group snapshot, event and eligibility changes; never hold across HTTP."""
+        outer = self._transaction_depth == 0
+        if outer:
+            self._conn.execute("BEGIN IMMEDIATE")
+        self._transaction_depth += 1
+        try:
+            yield
+            if outer:
+                self._conn.commit()
+        except BaseException:
+            if outer:
+                self._conn.rollback()
+            raise
+        finally:
+            self._transaction_depth -= 1
+
+    def _commit(self) -> None:
+        if self._transaction_depth == 0:
+            self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -169,7 +236,7 @@ class Database:
             """,
             (key, json.dumps(value), now),
         )
-        self._conn.commit()
+        self._commit()
 
     # --- Monitoring Runs ---
 
@@ -182,7 +249,7 @@ class Database:
             """,
             (run_type, now),
         )
-        self._conn.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def finish_run(
@@ -229,7 +296,7 @@ class Database:
                 run_id,
             ),
         )
-        self._conn.commit()
+        self._commit()
 
     def get_last_run(self) -> Optional[dict[str, Any]]:
         row = self._conn.execute(
@@ -316,11 +383,77 @@ class Database:
                 now,
             ),
         )
-        self._conn.commit()
+        self._commit()
 
     def count_internships(self) -> int:
         row = self._conn.execute("SELECT COUNT(*) AS cnt FROM internships").fetchone()
         return int(row["cnt"]) if row else 0
+
+    def list_internships(self) -> list[InternshipRecord]:
+        return [self._row_to_internship(row) for row in self._conn.execute("SELECT * FROM internships")]
+
+    def clear_freshness(self, internship_id: int) -> None:
+        self._conn.execute("DELETE FROM internship_freshness WHERE internship_id=?", (internship_id,))
+        self._commit()
+
+    def is_suspect_stale(self, internship_id: int) -> bool:
+        return self._conn.execute("SELECT 1 FROM internship_freshness WHERE internship_id=? AND missed_sweeps>=2",
+                                  (internship_id,)).fetchone() is not None
+
+    def eligibility_state(self, internship_id: int) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM internship_eligibility WHERE internship_id=?", (internship_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def store_eligibility(self, internship_id: int, *, period: int, eligible: bool,
+                          reason: Optional[str], delivery: str, event_id: Optional[int] = None,
+                          company_group_id: Optional[int] = None) -> None:
+        self._conn.execute("""
+            INSERT INTO internship_eligibility
+                (internship_id, period, eligible, reason, delivery, event_id, company_group_id, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(internship_id) DO UPDATE SET period=excluded.period, eligible=excluded.eligible,
+                reason=excluded.reason, delivery=excluded.delivery, event_id=excluded.event_id,
+                company_group_id=excluded.company_group_id, updated_at=excluded.updated_at
+        """, (internship_id, period, int(eligible), reason, delivery, event_id, company_group_id, utc_now_iso()))
+        self._commit()
+
+    def pending_eligibilities(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._conn.execute("""
+            SELECT * FROM internship_eligibility WHERE eligible=1 AND delivery='pending'
+            ORDER BY internship_id
+        """)]
+
+    def set_delivery(self, internship_id: int, period: int, delivery: str, *, expected: str) -> bool:
+        cursor = self._conn.execute("""
+            UPDATE internship_eligibility SET delivery=?, updated_at=?
+            WHERE internship_id=? AND period=? AND eligible=1 AND delivery=?
+        """, (delivery, utc_now_iso(), internship_id, period, expected))
+        self._commit()
+        return cursor.rowcount == 1
+
+    def recover_interrupted_deliveries(self) -> int:
+        # A crash during HTTP can leave an acknowledged message without a stored receipt.
+        # Do not automatically resend an ambiguous transmission.
+        cursor = self._conn.execute("""
+            UPDATE internship_eligibility SET delivery='uncertain', updated_at=? WHERE delivery='sending'
+        """, (utc_now_iso(),))
+        self._commit()
+        return cursor.rowcount
+
+    def get_change_event(self, event_id: int) -> Optional[dict[str, Any]]:
+        row = self._conn.execute("SELECT * FROM change_events WHERE id=?", (event_id,)).fetchone()
+        return dict(row) if row else None
+
+    def record_cycle_timing(self, run_id: int, expected: str, actual: str, drift: float, wall_drift: float) -> None:
+        self._conn.execute("INSERT INTO cycle_timing VALUES (?, ?, ?, ?, ?, NULL)",
+                           (run_id, expected, actual, drift, wall_drift))
+        self._commit()
+
+    def finish_cycle_timing(self, run_id: int, duration: float) -> None:
+        self._conn.execute("UPDATE cycle_timing SET execution_seconds=? WHERE run_id=?", (duration, run_id))
+        self._commit()
 
     def _row_to_internship(self, row: sqlite3.Row) -> InternshipRecord:
         return InternshipRecord(
@@ -415,6 +548,10 @@ class Database:
             if rec.company_id is not None and rec.company_id == company.id:
                 matched.append(rec)
                 continue
+            if rec.company_id is not None and self.get_company(rec.company_id) is not None:
+                # A verified explicit link to a different company wins over a
+                # potentially stale embedded slug or name.
+                continue
             if allow_slug_match and rec.raw_data and isinstance(rec.raw_data.get("company"), dict):
                 raw_slug = rec.raw_data["company"].get("slug")
                 if isinstance(raw_slug, str) and raw_slug.strip().lower() == target_slug:
@@ -465,7 +602,7 @@ class Database:
                 now,
             ),
         )
-        self._conn.commit()
+        self._commit()
 
     def count_companies(self) -> int:
         row = self._conn.execute("SELECT COUNT(*) AS cnt FROM companies").fetchone()
@@ -518,7 +655,7 @@ class Database:
                 1 if event.is_baseline else 0,
             ),
         )
-        self._conn.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def has_notification_been_sent(self, dedupe_key: str) -> bool:
@@ -557,7 +694,7 @@ class Database:
             """,
             (dedupe_key, event_id, channel, status, message_text, error_message, now),
         )
-        self._conn.commit()
+        self._commit()
 
     def count_notifications(self, status: Optional[str] = None) -> int:
         if status is None:

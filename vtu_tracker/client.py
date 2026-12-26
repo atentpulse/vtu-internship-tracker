@@ -279,9 +279,11 @@ class PortalApiClient:
         *,
         sleep_fn: Callable[[float], None] = time.sleep,
         transport: Optional[Any] = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self._sleep = sleep_fn
+        self._monotonic = monotonic
         self._external_transport = transport
         self._playwright: Any = None
         self._context: Any = None
@@ -289,6 +291,7 @@ class PortalApiClient:
         self.requests_made: int = 0
         self.last_rate_limit: Optional[int] = None
         self.last_rate_remaining: Optional[int] = None
+        self._rate_observed_at: Optional[float] = None
 
     def __enter__(self) -> "PortalApiClient":
         self.open()
@@ -344,6 +347,7 @@ class PortalApiClient:
         if rem_raw is not None:
             try:
                 self.last_rate_remaining = int(rem_raw.strip())
+                self._rate_observed_at = self._monotonic()
                 if self.last_rate_remaining <= self.config.rate_limit_reserve_remaining * 2:
                     logger.warning(
                         "Approaching API rate limit: X-RateLimit-Remaining=%d (limit=%s)",
@@ -451,22 +455,20 @@ class PortalApiClient:
         Perform a rate-limited, budget-enforced GET expecting a JSON object.
         Handles 401/403 immediately, respects 429 Retry-After, and backs off on 5xx/network errors.
         """
-        if self.requests_made >= self.config.max_requests_per_run:
-            raise RequestBudgetExceeded(
-                f"Per-run request budget reached ({self.config.max_requests_per_run})"
-            )
-        if (
-            self.last_rate_remaining is not None
-            and self.last_rate_remaining <= self.config.rate_limit_reserve_remaining
-        ):
-            raise RateLimitError(
-                f"Stopping proactively to respect X-RateLimit-Remaining={self.last_rate_remaining} "
-                f"(reserve={self.config.rate_limit_reserve_remaining}).",
-                retry_after_seconds=60.0,
-            )
-
         attempt = 0
         while True:
+            # Retries count as real requests, not merely successful pages.
+            if self.requests_made >= self.config.max_requests_per_run:
+                raise RequestBudgetExceeded(f"Per-run request budget reached ({self.config.max_requests_per_run})")
+            if self.last_rate_remaining is not None and self.last_rate_remaining <= self.config.rate_limit_reserve_remaining:
+                elapsed = self._monotonic() - self._rate_observed_at if self._rate_observed_at is not None else 0.0
+                # The verified portal window is 60 seconds. Never reuse a stale
+                # low remaining count indefinitely; allow one probe after the full window.
+                if elapsed < 60.0:
+                    raise RateLimitError(
+                        f"Stopping proactively to respect X-RateLimit-Remaining={self.last_rate_remaining} "
+                        f"(reserve={self.config.rate_limit_reserve_remaining}).", retry_after_seconds=60.0 - elapsed)
+                self.last_rate_remaining = None
             self._apply_rate_limit_delay()
             self.requests_made += 1
 
@@ -589,8 +591,12 @@ class PortalApiClient:
         """
         records: list[dict[str, Any]] = []
         page = 1
-        while page <= max_pages:
-            res = self.fetch_internships_page(page=page, extra_params={"company_id": company_id})
+        while page <= max_pages and self.requests_made < self.config.max_requests_per_run:
+            try:
+                res = self.fetch_internships_page(page=page, extra_params={"company_id": company_id})
+            except RequestBudgetExceeded:
+                # Keep previously verified pages rather than losing all results.
+                break
             records.extend(res.records)
             total_pages = res.pagination.total_pages
             has_more = (

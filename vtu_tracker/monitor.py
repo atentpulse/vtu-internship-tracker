@@ -7,10 +7,11 @@ import logging
 import signal
 import sys
 import threading
+import time
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Callable
 
 from vtu_tracker.client import (
     AuthenticationError,
@@ -23,9 +24,13 @@ from vtu_tracker.client import (
 from vtu_tracker.config import TrackerConfig
 from vtu_tracker.db import Database
 from vtu_tracker.diff import diff_company, diff_internship
+from vtu_tracker.eligibility import observe_eligibility, seed_existing_eligibility
 from vtu_tracker.filters import evaluate_internship_filter
+from vtu_tracker.freshness import record_feed_page
 from vtu_tracker.logging_setup import setup_logging
 from vtu_tracker.models import ChangeEvent, CompanyRecord, InternshipRecord, utc_now_iso
+from vtu_tracker.scheduling import CycleScheduler, CycleStart
+from vtu_tracker.process_lock import tracker_lock
 from vtu_tracker.telegram_notifier import TelegramNotifier
 
 logger = logging.getLogger("vtu_tracker.monitor")
@@ -101,215 +106,125 @@ def resolve_internship_filter_queries(
     return [None]
 
 
-def _process_internships_page(
-    *,
-    db: Database,
-    config: TrackerConfig,
-    notifier: TelegramNotifier,
-    run_id: int,
-    raw_records: list[dict],
-    is_baseline: bool,
-    summary: RunSummary,
+def _process_internship_record(
+    db: Database, config: TrackerConfig, run_id: int, record: InternshipRecord,
+    summary: RunSummary, *, is_baseline: bool, now: str,
+    company: Optional[CompanyRecord] = None, previous_company: Optional[CompanyRecord] = None,
+    group_id: Optional[int] = None, observed: bool = True,
 ) -> None:
-    parsed = PortalApiClient.parse_internships(raw_records)
+    """One eligibility path for feed observations and company-dependent changes."""
+    if config.auth_mode == "public":
+        record = replace(record, internship_applied=None)
+    previous = db.get_internship(record.id)
+    verified = company or db.get_company_for_internship(record)
+    if observed and record.company_id is None and verified is not None:
+        record = replace(record, company_id=verified.id)
+    prev_company = previous_company if company is not None else (
+        db.get_company_for_internship(previous) if previous is not None else None
+    )
+    current_eval = evaluate_internship_filter(record, config, company=verified)
+    prev_eval = evaluate_internship_filter(previous, config, company=prev_company) if previous else None
+    events = diff_internship(previous, record, is_baseline=is_baseline, detected_at=now) if observed else []
+    with db.transaction():
+        new_event_id = None
+        if observed:
+            db.upsert_internship(record, seen_at=now)
+            db.clear_freshness(record.id)
+            if previous is None:
+                summary.new_internships += 1
+            elif events:
+                summary.updated_internships += 1
+            for event in events:
+                event_id = db.record_change_event(run_id, replace(event, company=verified,
+                    normalized_type=current_eval.normalized_type, fee_unverified=current_eval.fee_unverified))
+                if event.event_type == "NEW_INTERNSHIP":
+                    new_event_id = event_id
+        if not is_baseline:
+            observe_eligibility(db, config, run_id, record, current_eval, previous=previous,
+                                previous_result=prev_eval, company=verified, detected_at=now, group_id=group_id,
+                                new_event_id=new_event_id)
+
+
+def _process_internships_page(
+    *, db: Database, config: TrackerConfig, notifier: TelegramNotifier, run_id: int,
+    raw_records: list[dict], is_baseline: bool, summary: RunSummary,
+) -> None:
     now = utc_now_iso()
-    for record in parsed:
-        # Unauthenticated public responses do not reflect user application history.
-        if config.auth_mode == "public":
-            record = replace(record, internship_applied=None)
-        previous = db.get_internship(record.id)
-        events = diff_internship(previous, record, is_baseline=is_baseline, detected_at=now)
-        verified_company = db.get_company_for_internship(record)
-        curr_eval = evaluate_internship_filter(record, config, company=verified_company)
-        prev_eval = (
-            evaluate_internship_filter(previous, config, company=None)
-            if previous is not None
-            else None
-        )
-        db.upsert_internship(record, seen_at=now)
-
-        if previous is None:
-            summary.new_internships += 1
-        elif events:
-            summary.updated_internships += 1
-
-        new_event_tuple: Optional[tuple[int, ChangeEvent]] = None
-        for event in events:
-            enriched = ChangeEvent(
-                entity_type=event.entity_type,
-                entity_id=event.entity_id,
-                event_type=event.event_type,
-                summary=event.summary,
-                dedupe_key=event.dedupe_key,
-                detected_at=event.detected_at,
-                field_name=event.field_name,
-                old_value=event.old_value,
-                new_value=event.new_value,
-                internship=event.internship,
-                company=verified_company,
-                normalized_type=curr_eval.normalized_type,
-                fee_unverified=curr_eval.fee_unverified,
-                is_baseline=is_baseline,
-            )
-            event_id = db.record_change_event(run_id, enriched)
-            if event.event_type == "NEW_INTERNSHIP":
-                new_event_tuple = (event_id, enriched)
-
-        if is_baseline:
-            continue
-
-        # Rule 1 & 2: Newly published Free or Stipend internship whose company is not under scrutiny
-        if previous is None and new_event_tuple is not None:
-            if curr_eval.should_notify:
-                ev_id, ev_obj = new_event_tuple
-                if notifier.notify_event(ev_id, ev_obj, filter_result=curr_eval):
-                    summary.notifications_sent += 1
-            else:
-                logger.debug(
-                    "Suppressed NEW_INTERNSHIP id=%s (%s): %s",
-                    record.id,
-                    record.title,
-                    curr_eval.exclusion_reason,
-                )
-            continue
-
-        # Rule 4: Existing internship transitioned from ineligible -> eligible
-        if (
-            previous is not None
-            and prev_eval is not None
-            and not prev_eval.should_notify
-            and curr_eval.should_notify
-        ):
-            elig_event = ChangeEvent(
-                entity_type="internship",
-                entity_id=record.id,
-                event_type="INTERNSHIP_BECAME_ELIGIBLE",
-                summary=f"Internship became eligible (previously: {prev_eval.exclusion_reason})",
-                dedupe_key=f"internship:{record.id}:became_eligible",
-                detected_at=now,
-                internship=record,
-                company=verified_company,
-                normalized_type=curr_eval.normalized_type,
-                fee_unverified=curr_eval.fee_unverified,
-                is_baseline=False,
-            )
-            elig_event_id = db.record_change_event(run_id, elig_event)
-            if notifier.notify_event(elig_event_id, elig_event, filter_result=curr_eval):
-                summary.notifications_sent += 1
-        elif events:
-            # Generic metadata updates are stored in SQLite and logged, but not sent to Telegram
-            logger.debug(
-                "Suppressed Telegram alert for internship id=%s metadata update (%d change event(s) stored in SQLite).",
-                record.id,
-                len(events),
-            )
+    for record in PortalApiClient.parse_internships(raw_records):
+        _process_internship_record(db, config, run_id, record, summary, is_baseline=is_baseline, now=now)
 
 
-def _find_eligible_internships_for_cleared_company(
-    *,
-    company: CompanyRecord,
-    db: Database,
-    config: TrackerConfig,
-    client: Optional[PortalApiClient],
-    now: str,
-) -> list[tuple[InternshipRecord, Any]]:
-    """
-    Gather internships belonging to a company that just cleared scrutiny from both SQLite
-    and permitted public API (?company_id=...), returning only eligible Free/Stipend items.
-    """
-    by_id: dict[int, InternshipRecord] = {}
-    for stored in db.get_internships_for_company(company):
-        by_id[stored.id] = stored
+def _company_signals(company: Optional[CompanyRecord]) -> tuple:
+    if company is None:
+        return (None, None, None)
+    enabled = company.raw_data.get("is_application_enabled")
+    return (company.is_under_scrutiny, company.status.strip().lower() if company.status else None,
+            enabled if isinstance(enabled, bool) else None)
 
-    if client is not None:
-        try:
-            raw_list = client.fetch_company_internships(company.id)
-            parsed = PortalApiClient.parse_internships(raw_list)
-            for rec in parsed:
-                if config.auth_mode == "public":
-                    rec = replace(rec, internship_applied=None)
-                if rec.company_id is None:
-                    rec = replace(rec, company_id=company.id)
-                db.upsert_internship(rec, seen_at=now)
-                by_id[rec.id] = rec
-        except (RequestBudgetExceeded, RateLimitError, TrackerClientError) as exc:
-            logger.warning(
-                "Company id=%s internship lookup fell back to local SQLite (%s).",
-                company.id,
-                exc,
-            )
 
-    eligible: list[tuple[InternshipRecord, Any]] = []
-    for rec in sorted(by_id.values(), key=lambda r: r.id, reverse=True):
-        f_res = evaluate_internship_filter(rec, config, company=company)
-        if f_res.should_notify:
-            eligible.append((rec, f_res))
-    return eligible
+def _company_restored(previous: Optional[CompanyRecord], current: CompanyRecord) -> bool:
+    if previous is None:
+        return False
+    old, new = _company_signals(previous), _company_signals(current)
+    return (new[0] is False and new[1] in (None, "published") and new[2] is not False
+            and ((old[0] is not False and new[0] is False)
+                 or (old[1] != "published" and new[1] == "published")
+                 or (old[2] is False and new[2] is True)))
 
 
 def _process_companies_page(
-    *,
-    db: Database,
-    config: TrackerConfig,
-    notifier: TelegramNotifier,
-    run_id: int,
-    raw_records: list[dict],
-    is_baseline: bool,
-    summary: RunSummary,
+    *, db: Database, config: TrackerConfig, notifier: TelegramNotifier, run_id: int,
+    raw_records: list[dict], is_baseline: bool, summary: RunSummary,
     client: Optional[PortalApiClient] = None,
 ) -> None:
-    parsed = PortalApiClient.parse_companies(raw_records)
-    now = utc_now_iso()
-    for record in parsed:
+    for record in PortalApiClient.parse_companies(raw_records):
+        now = utc_now_iso()
         previous = db.get_company(record.id)
         events = diff_company(previous, record, is_baseline=is_baseline, detected_at=now)
-        db.upsert_company(record, seen_at=now)
-
-        if previous is None:
-            summary.new_companies += 1
-        elif events:
-            summary.updated_companies += 1
-
-        clearance_event_id: Optional[int] = None
-        for event in events:
-            event_id = db.record_change_event(run_id, event)
-            if event.event_type == "COMPANY_SCRUTINY_CLEARED":
-                clearance_event_id = event_id
-            elif not is_baseline:
-                logger.debug(
-                    "Stored suppressed company event %s for company id=%s (%s) in SQLite.",
-                    event.event_type,
-                    record.id,
-                    record.name,
-                )
-
-        # Rule 3: Only notify when an existing company transitions True -> False AND has eligible Free/Stipend internships
-        if (
-            not is_baseline
-            and config.notify_company_events
-            and previous is not None
-            and previous.is_under_scrutiny is True
-            and record.is_under_scrutiny is False
-            and clearance_event_id is not None
-        ):
-            eligible_items = _find_eligible_internships_for_cleared_company(
-                company=record,
-                db=db,
-                config=config,
-                client=client,
-                now=now,
-            )
-            if eligible_items:
-                if notifier.notify_company_clearance(
-                    clearance_event_id, record, eligible_items, now
-                ):
-                    summary.notifications_sent += 1
-            else:
-                logger.info(
-                    "Company id=%s (%s) cleared scrutiny but has 0 eligible Free/Stipend internships; suppressing Telegram alert.",
-                    record.id,
-                    record.name,
-                )
+        old_app = _company_signals(previous)[2]
+        new_app = _company_signals(record)[2]
+        if previous is not None and old_app != new_app:
+            events.append(ChangeEvent(entity_type="company", entity_id=record.id,
+                event_type="COMPANY_APPLICATION_ENABLED_CHANGED", summary=f"{record.name}: application enabled changed",
+                field_name="is_application_enabled", old_value=str(old_app), new_value=str(new_app),
+                dedupe_key=f"company:{record.id}:application_enabled:{old_app}->{new_app}",
+                detected_at=now, company=record, is_baseline=is_baseline))
+        changed = not is_baseline and _company_signals(previous) != _company_signals(record)
+        restored = changed and _company_restored(previous, record)
+        local = {r.id: r for r in db.get_internships_for_company(record)} if changed else {}
+        if changed and previous is not None:
+            local.update({r.id: r for r in db.get_internships_for_company(previous)})
+        fresh = {}
+        deferred_error = None
+        if restored and config.notify_company_events and client is not None:
+            try:
+                # Preserve the existing bounded company-scoped lookup (up to five
+                # pages); every request consumes the same hard per-cycle budget.
+                raw_list = client.fetch_company_internships(record.id, max_pages=5)
+                for rec in PortalApiClient.parse_internships(raw_list):
+                    if rec.company_id is not None and rec.company_id != record.id:
+                        logger.warning("Ignoring mismatched company-scoped internship id=%s", rec.id)
+                        continue
+                    fresh[rec.id] = replace(rec, company_id=record.id)
+            except (RateLimitError, AuthenticationError) as exc:
+                deferred_error = exc
+            except (RequestBudgetExceeded, TrackerClientError) as exc:
+                logger.warning("Company id=%s internship lookup fell back to local SQLite (%s).", record.id, exc)
+        with db.transaction():
+            db.upsert_company(record, seen_at=now)
+            if previous is None:
+                summary.new_companies += 1
+            elif events:
+                summary.updated_companies += 1
+            for event in events:
+                db.record_change_event(run_id, event)
+            if changed:
+                group_id = record.id if restored and config.notify_company_events else None
+                for rec in {**local, **fresh}.values():
+                    _process_internship_record(db, config, run_id, rec, summary, is_baseline=False,
+                        now=now, company=record, previous_company=previous, group_id=group_id, observed=rec.id in fresh)
+        if deferred_error is not None:
+            raise deferred_error
 
 
 def run_baseline(
@@ -654,6 +569,8 @@ def run_monitoring_cycle(
     notifier: TelegramNotifier,
     *,
     shutdown: Optional[GracefulShutdown] = None,
+    cycle_start: Optional[CycleStart] = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> RunSummary:
     """
     Execute one incremental monitoring cycle (and periodic reconciliation when due).
@@ -665,6 +582,14 @@ def run_monitoring_cycle(
             "so initial records are stored without sending thousands of alerts."
         )
 
+    cycle_start = cycle_start or CycleScheduler(config.poll_interval_seconds, monotonic=monotonic).start()
+    seeded = seed_existing_eligibility(db, config)
+    if seeded:
+        logger.info("Initialized %d historical eligibility snapshots without notifications.", seeded)
+    recovered = db.recover_interrupted_deliveries()
+    if recovered:
+        logger.warning("%d interrupted Telegram deliveries marked uncertain; no automatic resend.", recovered)
+
     completed_count = db.count_completed_runs()
     is_reconcile_due = (
         config.reconcile_every_n_runs > 0
@@ -672,6 +597,8 @@ def run_monitoring_cycle(
     )
     run_type = "reconcile" if is_reconcile_due else "incremental"
     run_id = db.start_run(run_type)
+    db.record_cycle_timing(run_id, cycle_start.expected.isoformat(), cycle_start.actual.isoformat(),
+                           cycle_start.drift, cycle_start.wall_drift)
     summary = RunSummary(run_id=run_id, status="running")
     client.reset_run_budget()
 
@@ -780,6 +707,7 @@ def run_monitoring_cycle(
                 summary=summary,
             )
 
+            record_feed_page(db, f"internships{key_suffix}", extra_params, 1, page1_res)
             target_pages = _select_incremental_pages(
                 i_order,
                 i_total_pages,
@@ -806,6 +734,8 @@ def run_monitoring_cycle(
                     is_baseline=False,
                     summary=summary,
                 )
+
+                record_feed_page(db, f"internships{key_suffix}", extra_params, page_num, res)
 
             reconcile_feeds.append(
                 {
@@ -863,6 +793,7 @@ def run_monitoring_cycle(
                             is_baseline=False,
                             summary=summary,
                         )
+                        record_feed_page(db, feed["key"], feed["extra_params"], page_num, res)
                     else:
                         c_res = client.fetch_companies_page(feed["endpoint"], page=page_num)
                         summary.pages_fetched += 1
@@ -901,6 +832,7 @@ def run_monitoring_cycle(
         summary.status = "rate_limited"
         summary.retry_after_seconds = exc.retry_after_seconds
         summary.error_message = str(exc)
+        db.set_state("portal_retry_not_before", (datetime.now(timezone.utc) + timedelta(seconds=exc.retry_after_seconds or 60)).isoformat())
         logger.warning("Monitoring cycle paused by rate limit: %s", exc)
     except RequestBudgetExceeded as exc:
         summary.status = "completed"
@@ -911,6 +843,20 @@ def run_monitoring_cycle(
         summary.error_message = str(exc)
         logger.error("Monitoring cycle error: %s", exc)
     finally:
+        if summary.status in {"completed", "rate_limited", "error"} and not (shutdown and shutdown.should_stop()):
+            try:
+                summary.notifications_sent += notifier.deliver_pending()
+            except Exception as exc:
+                # Keep the run record even if delivery bookkeeping fails. A durable
+                # sending claim is treated as uncertain at the next cycle.
+                logger.error("Pending delivery bookkeeping failed (%s).", type(exc).__name__)
+                summary.status = "error"
+                summary.error_message = f"Pending delivery bookkeeping failed ({type(exc).__name__})"
+        if shutdown and shutdown.should_stop() and summary.status == "completed":
+            summary.status = "stopped"
+        duration = max(0.0, monotonic() - cycle_start.monotonic)
+        db.finish_cycle_timing(run_id, duration)
+        logger.info("Cycle #%s execution duration=%.2fs, start drift=%.2fs", run_id, duration, cycle_start.drift)
         summary.requests_made = client.requests_made
         db.finish_run(
             run_id,
@@ -1029,6 +975,20 @@ def cmd_status(config: TrackerConfig, db: Database) -> int:
     )
 
     print(f"Notifications sent: {db.count_notifications('sent')}")
+    tables = {row[0] for row in db._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "internship_eligibility" in tables:
+        deliveries = {row[0]: row[1] for row in db._conn.execute(
+            "SELECT delivery, COUNT(*) FROM internship_eligibility GROUP BY delivery")}
+        print(f"Eligibility deliveries: pending={deliveries.get('pending', 0)}, "
+              f"uncertain={deliveries.get('uncertain', 0)}, sent={deliveries.get('sent', 0)}")
+    if "internship_freshness" in tables:
+        suspect = db._conn.execute("SELECT COUNT(DISTINCT internship_id) FROM internship_freshness WHERE missed_sweeps>=2").fetchone()[0]
+        print(f"Suspect stale listings (not confirmed removed): {suspect}")
+    if "cycle_timing" in tables:
+        timing = db._conn.execute("SELECT * FROM cycle_timing ORDER BY run_id DESC LIMIT 1").fetchone()
+        if timing:
+            print(f"Last timing: expected={timing['expected_start_at']}, actual={timing['actual_start_at']}, "
+                  f"drift={timing['drift_seconds']:.2f}s, duration={timing['execution_seconds']}s")
     print(f"Verified companies endpoint: {resolve_companies_endpoint(config, db) or 'Not verified yet'}")
 
     if filter_queries == [None]:
@@ -1069,6 +1029,11 @@ def is_monitoring_past_end_date(
     return current_date > config.monitoring_end_date
 
 
+def _portal_cooldown(db: Database) -> float:
+    until = db.get_state("portal_retry_not_before")
+    return max(0.0, (datetime.fromisoformat(until) - datetime.now(timezone.utc)).total_seconds()) if until else 0.0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vtu_tracker",
@@ -1091,6 +1056,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run", help="Run continuous monitoring loop until stopped or auth expires")
     sub.add_parser("status", help="Show local monitoring status and database counts")
     sub.add_parser("test-telegram", help="Send a test Telegram message")
+    migrate_p = sub.add_parser("migrate", help="Offline eligibility migration (stop legacy tracker first)")
+    migrate_p.add_argument("--confirm-stopped", action="store_true", help="Confirm the legacy tracker is stopped and backup verified")
     return parser
 
 
@@ -1099,15 +1066,38 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     config = TrackerConfig.from_env(args.env_file)
+    if args.command == "status":
+        with Database(config.sqlite_db_path, readonly=True) as db:
+            return cmd_status(config, db)
+    if args.command == "migrate":
+        if not args.confirm_stopped:
+            print("Stop the legacy tracker, verify the backup, then use migrate --confirm-stopped.", file=sys.stderr)
+            return 1
+        with Database(config.sqlite_db_path, readonly=True) as existing:
+            if not existing.get_state("baseline_completed", False):
+                logger.error("Migration requires an existing completed baseline.")
+                return 1
+    elif config.sqlite_db_path.exists():
+        # A legacy process has no singleton lock. Never implicitly migrate its
+        # completed database just because a new CLI command was invoked.
+        with Database(config.sqlite_db_path, readonly=True) as existing:
+            has_periods = existing._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='internship_eligibility'"
+            ).fetchone()
+            if existing.get_state("baseline_completed", False) and not has_periods:
+                print("Legacy database detected. Stop the old monitor, back up, then explicitly migrate; no writes made.", file=sys.stderr)
+                return 1
     config.ensure_directories()
     setup_logging(config.log_level, config.log_file_path)
 
-    with Database(config.sqlite_db_path) as db:
+    with tracker_lock(config.sqlite_db_path), Database(config.sqlite_db_path) as db:
+        if args.command == "migrate":
+            seeded = seed_existing_eligibility(db, config)
+            check = db._conn.execute("PRAGMA quick_check").fetchone()[0]
+            logger.info("Offline migration: seeded=%d, quick_check=%s", seeded, check)
+            return 0 if check == "ok" else 1
         if args.command == "login":
             return cmd_login(config, db)
-
-        if args.command == "status":
-            return cmd_status(config, db)
 
         notifier = TelegramNotifier(config, db)
 
@@ -1135,6 +1125,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0 if res.status in {"completed", "partial", "stopped"} else 1
 
         if args.command == "once":
+            if _portal_cooldown(db) > 0:
+                logger.warning("Stored portal Retry-After is still active; no requests made.")
+                return 1
             if is_monitoring_past_end_date(config):
                 logger.info(
                     "Monitoring end date (%s) has passed. Scheduled monitoring stopped.",
@@ -1165,6 +1158,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 config.monitoring_end_date or "none",
             )
             with PortalApiClient(config) as client:
+                scheduler = CycleScheduler(config.poll_interval_seconds)
+                wait = _portal_cooldown(db)
+                if wait > 0:
+                    logger.warning("Resuming persisted portal Retry-After: %.1fs", wait)
+                    if shutdown.wait(wait):
+                        return 0
+                    scheduler = CycleScheduler(config.poll_interval_seconds)
                 while not shutdown.should_stop():
                     if is_monitoring_past_end_date(config):
                         logger.info(
@@ -1177,7 +1177,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                             dedupe_key=f"monitoring_ended:{config.monitoring_end_date}",
                         )
                         break
-                    res = run_monitoring_cycle(config, db, client, notifier, shutdown=shutdown)
+                    cycle_start = scheduler.start()
+                    res = run_monitoring_cycle(config, db, client, notifier, shutdown=shutdown, cycle_start=cycle_start)
                     logger.info(
                         "Cycle #%d done: status=%s pages=%d new_int=%d upd_int=%d new_comp=%d upd_comp=%d sent=%d",
                         res.run_id,
@@ -1192,11 +1193,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     if res.should_stop_daemon:
                         logger.error("Stopping monitoring loop due to access/authentication failure.")
                         return 2
-                    wait_seconds = max(
-                        float(config.poll_interval_seconds),
-                        float(res.retry_after_seconds or 0.0),
-                    )
-                    if shutdown.wait(wait_seconds):
+                    scheduler.schedule_next(cycle_start, max(float(res.retry_after_seconds or 0), _portal_cooldown(db)))
+                    if scheduler.wait(shutdown.wait):
                         break
             logger.info("Monitoring loop stopped cleanly.")
             return 0

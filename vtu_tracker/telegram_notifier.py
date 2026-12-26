@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import html
 import json
 import logging
+import socket
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -13,7 +13,8 @@ from typing import Any, Callable, Optional
 
 from vtu_tracker.config import TrackerConfig
 from vtu_tracker.db import Database
-from vtu_tracker.filters import FilterResult, normalize_internship_type, parse_fee_amount
+from vtu_tracker.filters import FilterResult, evaluate_internship_filter, normalize_internship_type, parse_fee_amount
+from vtu_tracker.eligibility import period_key
 from vtu_tracker.models import ChangeEvent, CompanyRecord, InternshipRecord, utc_now_iso
 
 logger = logging.getLogger("vtu_tracker.telegram")
@@ -152,6 +153,7 @@ def format_company_clearance_alert(
     eligible_items: list[tuple[InternshipRecord, FilterResult]],
     config: TrackerConfig,
     detected_at: str,
+    *, scrutiny_clearance: bool = True,
 ) -> str:
     """
     Format one consolidated Telegram notification when an existing company
@@ -321,8 +323,17 @@ class TelegramNotifier:
         try:
             response = self._post(url, json=payload, timeout=15)
         except Exception as exc:  # noqa: BLE001
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+                return False, f"Connection not established: {type(reason).__name__}"
             return False, f"Network error: {type(exc).__name__}"
 
+        if response.status_code == 429:
+            try:
+                retry = max(1, int(response.json().get("parameters", {}).get("retry_after", 60)))
+            except (ValueError, TypeError, AttributeError):
+                retry = 60
+            self.db.set_state("telegram_retry_not_before", (datetime.now(timezone.utc) + timedelta(seconds=retry)).isoformat())
         if response.status_code != 200:
             return False, f"Telegram API HTTP {response.status_code}"
 
@@ -336,121 +347,127 @@ class TelegramNotifier:
         return True, None
 
     @staticmethod
-    def eligible_dedupe_key(internship_id: int) -> str:
-        return f"internship_eligible:{internship_id}"
+    def eligible_dedupe_key(internship_id: int, period: int = 1) -> str:
+        return period_key(internship_id, period)
 
-    def notify_event(
-        self,
-        event_id: int,
-        event: ChangeEvent,
-        *,
-        filter_result: Optional[FilterResult] = None,
-    ) -> bool:
-        """
-        Send Telegram alert for an actionable internship ChangeEvent unless baseline or already sent.
-        Records both event.dedupe_key and internship_eligible:{id} to prevent cross-trigger duplicates.
-        """
-        if event.is_baseline:
+    def _retry_allowed(self) -> bool:
+        until = self.db.get_state("telegram_retry_not_before")
+        return not until or datetime.now(timezone.utc) >= datetime.fromisoformat(until)
+
+    def _send_periods(self, states: list[dict], message: str) -> bool:
+        if not states or not self.is_configured() or not self._retry_allowed():
             return False
-
-        if self.db.has_notification_been_sent(event.dedupe_key):
-            logger.debug("Skipping duplicate notification for %s", event.dedupe_key)
+        if len(message) > TELEGRAM_MAX_LENGTH:
+            logger.error("Eligibility alert exceeds Telegram limit; kept pending for review.")
             return False
-
-        if event.entity_type == "internship":
-            elig_key = self.eligible_dedupe_key(event.entity_id)
-            if self.db.has_notification_been_sent(elig_key):
-                logger.debug("Skipping already-notified eligible internship %s", elig_key)
-                return False
-
-        message = format_event_message(event, self.config, filter_result=filter_result)
+        # Reserve the entire message before HTTP; a crash in flight is ambiguous.
+        with self.db.transaction():
+            for state in states:
+                if not self.db.set_delivery(state["internship_id"], state["period"], "sending", expected="pending"):
+                    raise RuntimeError("Eligibility delivery claim changed unexpectedly")
         ok, err = self._send_raw_html(message)
-        status = (
-            "sent"
-            if ok
-            else ("skipped" if err in {"telegram_disabled", "telegram_not_configured"} else "failed")
-        )
-        self.db.record_notification(
-            dedupe_key=event.dedupe_key,
-            event_id=event_id,
-            channel="telegram",
-            status=status,
-            message_text=message,
-            error_message=err,
-        )
-        if ok and event.entity_type == "internship":
-            self.db.record_notification(
-                dedupe_key=self.eligible_dedupe_key(event.entity_id),
-                event_id=event_id,
-                channel="telegram",
-                status="sent",
-                message_text=message,
-                error_message=None,
-            )
-        if not ok and status == "failed":
-            logger.error("Failed sending Telegram notification (%s): %s", event.dedupe_key, err)
+        ambiguous = bool(err and (err.startswith("Network error") or err == "Invalid JSON from Telegram API"))
+        status = "sent" if ok else ("uncertain" if ambiguous else "failed")
+        delivery = "sent" if ok else ("uncertain" if ambiguous else "pending")
+        with self.db.transaction():
+            for state in states:
+                self.db.record_notification(dedupe_key=period_key(state["internship_id"], state["period"]),
+                    event_id=state["event_id"], channel="telegram", status=status, message_text=message, error_message=err)
+                self.db.set_delivery(state["internship_id"], state["period"], delivery, expected="sending")
+        if not ok:
+            logger.warning("Telegram eligibility delivery %s (%s); %s.", status, err,
+                           "requires receipt review" if ambiguous else "will retry while eligible")
         return ok
 
-    def notify_company_clearance(
-        self,
-        event_id: int,
-        company: CompanyRecord,
-        eligible_items: list[tuple[InternshipRecord, FilterResult]],
-        detected_at: str,
-    ) -> bool:
-        """
-        Send one consolidated notification for a company that cleared scrutiny and has
-        eligible unnotified Free/Stipend internships.
-        """
-        if not eligible_items:
-            return False
+    def _event_for_state(self, state: dict, rec: InternshipRecord, company: Optional[CompanyRecord]) -> ChangeEvent:
+        stored = self.db.get_change_event(state["event_id"]) if state["event_id"] is not None else None
+        return ChangeEvent(entity_type="internship", entity_id=rec.id,
+            event_type=stored["event_type"] if stored else "INTERNSHIP_BECAME_ELIGIBLE",
+            summary=stored["summary"] if stored else "Eligible internship",
+            dedupe_key=period_key(rec.id, state["period"]),
+            detected_at=stored["detected_at"] if stored else state["updated_at"], internship=rec, company=company)
 
-        unnotified = [
-            (rec, f_res)
-            for rec, f_res in eligible_items
-            if not self.db.has_notification_been_sent(self.eligible_dedupe_key(rec.id))
-        ]
-        if not unnotified:
-            logger.debug(
-                "All eligible internships for cleared company id=%s were already notified; suppressing duplicate alert.",
-                company.id,
-            )
-            return False
+    def _send_group(self, company: CompanyRecord, items: list[tuple[dict, InternshipRecord, FilterResult]],
+                    detected_at: str, scrutiny_clearance: bool) -> int:
+        # Split instead of marking omitted internships as sent when a long message is truncated.
+        sent = 0
+        chunk = []
+        def render(group):
+            return format_company_clearance_alert(company, [(r, f) for _, r, f in group],
+                self.config, detected_at, scrutiny_clearance=scrutiny_clearance)
+        def send(group):
+            message = render(group)
+            if "more eligible internship(s) on portal" in message:
+                state, rec, f = group[0]
+                message = format_internship_alert(self._event_for_state(state, rec, company), self.config, filter_result=f)
+            return int(self._send_periods([state for state, _, _ in group], message))
+        for item in items:
+            trial = chunk + [item]
+            if chunk and "more eligible internship(s) on portal" in render(trial):
+                sent += send(chunk)
+                chunk = [item]
+            else:
+                chunk = trial
+        if chunk:
+            sent += send(chunk)
+        return sent
 
-        ids_sig = ",".join(str(rec.id) for rec, _ in sorted(unnotified, key=lambda x: x[0].id))
-        digest = hashlib.sha256(ids_sig.encode("utf-8")).hexdigest()[:12]
-        dedupe_key = f"company:{company.id}:scrutiny_cleared:{digest}"
-        if self.db.has_notification_been_sent(dedupe_key):
-            return False
+    def deliver_pending(self) -> int:
+        """One attempt per pending period per cycle; recheck eligibility before sending."""
+        sent = 0
+        groups = {}
+        for state in self.db.pending_eligibilities():
+            rec = self.db.get_internship(state["internship_id"])
+            if rec is None:
+                continue
+            company = self.db.get_company_for_internship(rec)
+            result = evaluate_internship_filter(rec, self.config, company=company)
+            if not result.should_notify:
+                if result.exclusion_reason != "company_scrutiny_unknown":
+                    self.db.store_eligibility(rec.id, period=state["period"], eligible=False,
+                        reason=result.exclusion_reason, delivery="closed")
+                continue
+            if self.db.is_suspect_stale(rec.id):
+                logger.debug("Deferring stale cached internship %s until it is observed again.", rec.id)
+                continue
+            if company and state["company_group_id"] == company.id:
+                groups.setdefault(company.id, (company, []))[1].append((state, rec, result))
+            else:
+                event = self._event_for_state(state, rec, company)
+                message = format_internship_alert(event, self.config, filter_result=result)
+                sent += int(self._send_periods([state], message))
+        for company, items in groups.values():
+            events = [self._event_for_state(state, rec, company) for state, rec, _ in items]
+            scrutiny = any("previously: company_under_scrutiny" in event.summary for event in events)
+            sent += self._send_group(company, items, min(event.detected_at for event in events), scrutiny)
+        return sent
 
-        message = format_company_clearance_alert(company, unnotified, self.config, detected_at)
-        ok, err = self._send_raw_html(message)
-        status = (
-            "sent"
-            if ok
-            else ("skipped" if err in {"telegram_disabled", "telegram_not_configured"} else "failed")
-        )
-        self.db.record_notification(
-            dedupe_key=dedupe_key,
-            event_id=event_id,
-            channel="telegram",
-            status=status,
-            message_text=message,
-            error_message=err,
-        )
-        if ok:
-            for rec, _ in unnotified:
-                self.db.record_notification(
-                    dedupe_key=self.eligible_dedupe_key(rec.id),
-                    event_id=event_id,
-                    channel="telegram",
-                    status="sent",
-                    message_text=message,
-                    error_message=None,
-                )
-        elif status == "failed":
-            logger.error("Failed sending consolidated company clearance alert (%s): %s", dedupe_key, err)
-        return ok
+    def _ensure_direct_period(self, internship_id: int, event_id: int, group: Optional[int] = None) -> Optional[dict]:
+        # Compatibility for callers supplying an already-verified actionable event.
+        state = self.db.eligibility_state(internship_id)
+        if state is None:
+            self.db.store_eligibility(internship_id, period=1, eligible=True, reason=None,
+                                      delivery="pending", event_id=event_id, company_group_id=group)
+            state = self.db.eligibility_state(internship_id)
+        return state if state and state["eligible"] and state["delivery"] == "pending" else None
+
+    def notify_event(self, event_id: int, event: ChangeEvent, *, filter_result: Optional[FilterResult] = None) -> bool:
+        if (event.is_baseline or event.entity_type != "internship"
+                or event.event_type not in {"NEW_INTERNSHIP", "INTERNSHIP_BECAME_ELIGIBLE"}
+                or (filter_result and not filter_result.should_notify)):
+            return False
+        state = self._ensure_direct_period(event.entity_id, event_id)
+        return bool(state and self._send_periods([state], format_event_message(event, self.config, filter_result=filter_result)))
+
+    def notify_company_clearance(self, event_id: int, company: CompanyRecord,
+                                 eligible_items: list[tuple[InternshipRecord, FilterResult]], detected_at: str) -> bool:
+        items = []
+        for rec, result in eligible_items:
+            if result.should_notify:
+                state = self._ensure_direct_period(rec.id, event_id, company.id)
+                if state:
+                    items.append((state, rec, result))
+        return bool(items and self._send_group(company, items, detected_at, True))
 
     def send_system_alert(
         self,

@@ -172,12 +172,12 @@ def _extract_company_signals(
             pub_status = str(raw_st).strip()
 
     app_enabled: Optional[bool] = None
-    if isinstance(raw_comp.get("is_application_enabled"), bool):
-        app_enabled = raw_comp["is_application_enabled"]
-    elif company is not None and company.raw_data and isinstance(
+    if company is not None and company.raw_data and isinstance(
         company.raw_data.get("is_application_enabled"), bool
     ):
         app_enabled = company.raw_data["is_application_enabled"]
+    elif isinstance(raw_comp.get("is_application_enabled"), bool):
+        app_enabled = raw_comp["is_application_enabled"]
 
     return scrutiny, pub_status, app_enabled
 
@@ -204,7 +204,7 @@ def evaluate_internship_filter(
         if item.strip()
     }
 
-    if normalized_type is None or normalized_type.lower() not in allowed_lower:
+    if normalized_type not in {"Free", "Stipend"} or normalized_type.lower() not in allowed_lower:
         return FilterResult(
             should_notify=False,
             normalized_type=normalized_type,
