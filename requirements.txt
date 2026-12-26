@@ -1,0 +1,6 @@
+# Core runtime & testing dependencies for default public API monitoring
+python-dotenv>=1.0.1,<2.0.0
+pytest>=8.3.0,<9.0.0
+
+# Optional: only required if explicitly enabling VTU_AUTH_MODE=playwright
+# playwright>=1.49.0,<2.0.0
