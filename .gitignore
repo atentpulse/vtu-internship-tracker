@@ -51,3 +51,8 @@ Thumbs.db
 
 docs/
 CHANGELOG.md
+PROJECT_HANDOVER.md
+
+# Private Markdown documentation
+*.md
+!/README.md

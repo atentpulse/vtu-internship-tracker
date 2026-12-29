@@ -280,11 +280,13 @@ class PortalApiClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         transport: Optional[Any] = None,
         monotonic: Callable[[], float] = time.monotonic,
+        follow_redirects: bool = True,
     ) -> None:
         self.config = config
         self._sleep = sleep_fn
         self._monotonic = monotonic
         self._external_transport = transport
+        self._follow_redirects = follow_redirects
         self._playwright: Any = None
         self._context: Any = None
         self._in_memory_auth_header: Optional[str] = None
@@ -420,7 +422,15 @@ class PortalApiClient:
         if self.config.auth_mode == "public":
             req = urllib.request.Request(url, headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=self.config.request_timeout_seconds) as resp:
+                if self._follow_redirects:
+                    response = urllib.request.urlopen(req, timeout=self.config.request_timeout_seconds)
+                else:
+                    class NoRedirect(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, req, fp, code, msg, headers, newurl):
+                            return None
+                    response = urllib.request.build_opener(NoRedirect()).open(
+                        req, timeout=self.config.request_timeout_seconds)
+                with response as resp:
                     status = resp.status
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                     raw_text = resp.read().decode("utf-8", errors="replace")

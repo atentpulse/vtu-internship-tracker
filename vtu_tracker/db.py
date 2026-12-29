@@ -521,7 +521,15 @@ class Database:
 
     def get_internships_for_company(self, company: CompanyRecord) -> list[InternshipRecord]:
         """Return all stored internships whose relationship to `company` can be verified."""
-        rows = self._conn.execute("SELECT * FROM internships").fetchall()
+        # Only deserialize potentially linked rows. Explicit links to a different
+        # verified company cannot match (same precedence as the original loop).
+        rows = self._conn.execute("""
+            SELECT * FROM internships WHERE company_id=?
+            UNION ALL
+            SELECT i.* FROM internships i WHERE i.company_id IS NULL OR
+                (i.company_id!=? AND NOT EXISTS
+                    (SELECT 1 FROM companies c WHERE c.id=i.company_id))
+        """, (company.id, company.id)).fetchall()
         matched: list[InternshipRecord] = []
         target_slug = company.slug.strip().lower() if company.slug and company.slug.strip() else None
         target_name = " ".join(company.name.strip().lower().split()) if company.name else None

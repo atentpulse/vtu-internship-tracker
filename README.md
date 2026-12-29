@@ -1,215 +1,252 @@
 # VTU Internship Tracker
 
-Lightweight, read-only Python data pipeline and monitoring service for the **VTU Internship Portal** (`https://vtu.internyet.in`). Designed to detect newly published **Free** and **Stipend** internships and company eligibility restorations quickly, persist state in SQLite, and deliver deduplicated, actionable Telegram alerts.
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB)
+![Last verified tests](https://img.shields.io/badge/tests-138%20passed-brightgreen)
 
-> **Read-Only Safety Notice:** This project performs read-only HTTP `GET` monitoring on publicly accessible portal endpoints. It never automates internship applications, never bypasses CAPTCHAs or access restrictions, never fabricates seat availability, and stops scheduled monitoring automatically after **December 31, 2026**.
+**A read-only, stateful internship monitoring pipeline built with Python, paginated REST APIs, SQLite and Telegram.**
 
----
+The project helps students discover new Free and Stipend internship listings and existing opportunities that become eligible when companies clear scrutiny or restore application eligibility on the [VTU internship portal](https://vtu.internyet.in).
 
-## Problem Statement
+> **Release status:** V1 is deployed on AWS. V2.1 is an opt-in release candidate verified through automated tests and simulated workloads; production database migration verification and explicit deployment approval are still required.
 
-The VTU Internship Portal lists over 2,500 internships across 1,300+ companies, mixing paid training programs (`Paid`, `Paid & Stipend`) with genuine `Free` and `Stipend` internships, while many companies remain temporarily blocked under administrative scrutiny (`is_under_scrutiny = true`). Manually refreshing dozens of pages before the **December 31, 2026** application deadline is error-prone and slow—especially when an existing company clears scrutiny and its previously blocked internships become eligible.
+## Project overview
 
-**VTU Internship Tracker** solves this by maintaining a local SQLite snapshot of companies and `Free`/`Stipend` internships, checking newest pages every 5 minutes, sweeping older company and internship pages via proportional rolling reconciliation, and sending Telegram alerts **only** when an internship is verified as eligible for application.
+Students looking for internships near an application deadline often have to repeatedly check multiple listing pages, distinguish paid listings from relevant opportunities, and discover when previously blocked companies become eligible again. Newest-page polling alone can miss changes on older pages.
 
----
+This tracker maintains a local company and internship snapshot, incrementally ingests publicly accessible listings, samples older pages through reconciliation, detects relevant changes, and prepares actionable Telegram notifications. Its goal is to improve discovery and reduce repeated manual checks without increasing the configured request budget or automating applications.
 
-## Key Features & Technology Stack
+## Key features
 
-- **Public Unauthenticated API Ingestion:** Uses Python standard library `urllib.request` against verified public `vtuapi.internyet.in/api/v2` endpoints—no VTU account credentials, cookies, or browser automation required.
-- **Server-Side + Local Eligibility Validation:** Queries `internship_type=Free` and `internship_type=Stipend` directly, while locally validating fees, deadlines, `is_under_scrutiny`, publication status (`Published`), and `is_application_enabled`.
-- **Company-Prioritized Rolling Reconciliation:** Sweeps older company pages (`12` pages/cycle) alongside older `Free` (`2`) and `Stipend` (`1`) pages within a strict `25`-request cycle budget (`24` requests/cycle).
-- **Consolidated Company Eligibility Alerts:** Verified scrutiny clearance, publication restoration or application re-enablement re-evaluates linked listings and uses the bounded company-scoped endpoint. Only newly eligible `Free`/`Stipend` periods are alerted.
-- **Noise Suppression with Full Audit Trail:** Suppresses noisy Telegram alerts (`Paid`, `Paid & Stipend`, count changes, `Published -> Re-submitted`, companies entering scrutiny, metadata-only updates) while recording every change in SQLite `change_events` and rotating logs.
-- **SQLite State & Deduplication:** Persistent WAL-mode SQLite database with numbered eligibility periods, durable pending delivery, shared cross-trigger keys and IST timestamps.
+- **Incremental REST ingestion:** paginated company, Free and Stipend feeds, checkpointed initialization and record normalization.
+- **Adaptive scheduling:** persistent page tasks, company-first cold-start coverage and balanced recent, historical and follow-up work.
+- **Company-specific reconciliation:** bounded listing refreshes when relevant company or internship changes are observed.
+- **Stateful change detection:** transactional SQLite snapshots, change events, eligibility periods and delivery history.
+- **Actionable alerts:** newly eligible Free and Stipend opportunities, including verified reopenings, rather than generic company or metadata changes.
+- **Reliability controls:** shared rolling request budget, rate-limit responses, persistent cooldown, restart recovery and graceful shutdown.
+- **Operational diagnostics:** read-only status commands, reproducible mock benchmarks, isolated migration verification and rollback utilities.
 
-**Technology Stack:** Python 3.12 · SQLite (WAL mode) · `urllib.request` · Telegram Bot API · `python-dotenv` · Python `logging` (with secret redaction) · `pytest`
+## Technology stack
 
----
+| Technology | Role |
+| --- | --- |
+| Python 3.12+ | Ingestion, scheduling, normalization, filtering and CLI |
+| REST APIs / `urllib.request` | Public, read-only HTTP GET requests and pagination |
+| `concurrent.futures` | Bounded HTTP worker pool, with a single coordinator for processing |
+| SQLite (WAL mode) | Durable snapshots, event history, scheduling and notification state |
+| Telegram Bot API | Actionable internship notifications |
+| `python-dotenv` / Python logging | Local configuration and redacted operational logs |
+| Pytest | Offline regression, migration, recovery and scheduling tests |
+| AWS | Hosting of the existing V1 production service |
 
-## System Architecture
+## System architecture
+
+V2.1 uses the V2 processing and delivery pipeline with a more adaptive scheduler. It supports one or two bounded HTTP workers; the coordinator is the single SQLite writer and controls notification delivery.
 
 ```mermaid
 flowchart TD
-    A["Public VTU API v2 (Free, Stipend, Companies)"] --> B["PortalApiClient (Rate-Limited HTTP GET)"]
-    B --> C["Normalizer & Diff Engine (InternshipRecord, CompanyRecord)"]
-    C --> D["SQLite Store (companies, internships, change_events, portal_state)"]
-    C --> E["Eligibility Engine (Type, Fee, Deadline, Company Scrutiny & Status)"]
-    E --> F{"Actionable Trigger?"}
-    F -- "New Eligible / Became Eligible" --> G["TelegramNotifier (Deduplicated IST Alert)"]
-    F -- "Company Cleared Scrutiny" --> H["Fetch Company Internships (?company_id=...)"]
-    H --> E
-    H --> I["Consolidated Clearance Alert"]
-    F -- "Suppressed Noise / Metadata" --> D
-    G --> J["SQLite notifications (dedupe_key UNIQUE)"]
-    I --> J
+    S["V2.1 adaptive scheduler"] --> R["Shared request admission and pacing"]
+    R --> W["Bounded HTTP workers"]
+    W --> A["Public company / internship REST APIs"]
+    A --> W
+    W --> P["Coordinator: normalize, diff and evaluate eligibility"]
+    P --> D[("SQLite: snapshots, events, tasks, attempts and delivery")]
+    D --> S
+    P --> C["Company-scoped reconciliation intent"]
+    C --> S
+    D --> N["Pending notifications and deduplication"]
+    N --> T["Telegram Bot API"]
+    N --> D
 ```
 
----
+Only public GET requests are sent to the internship portal. The Telegram connector is a separate outbound notification channel; it does not submit applications or modify portal records.
 
-## End-to-End Data Pipeline
+## End-to-end workflow
 
-1. **Ingestion & Pagination (`client.py`):** Sequentially fetches JSON pages (`meta.pagination.last_page`, `18` records/page) with `1.5s` + jitter delays, tracking `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
-2. **Baseline Initialization (`baseline`):** Performs a one-time checkpointed scan across `Free` (43 pages), `Stipend` (16 pages), and `Companies` (74 pages) while suppressing individual Telegram alerts to prevent notification floods.
-3. **Incremental Polling (Phase A — every 5 minutes):**
-   - **Phase A1 (Companies, pages 1–3):** Checks newest companies first so scrutiny clearances resolve before internship scans run.
-   - **Phase A2 (Internships, pages 1–3 each):** Checks newest `Free` and `Stipend` listings.
-4. **Rolling Reconciliation (Phase B — every cycle):** Allocates `15` older pages proportionally (`12` Companies, `2` Free, `1` Stipend) via persistent cursors updated after each fetched page.
-5. **Diff & Eligibility (`diff.py`, `filters.py`):** Compares incoming records against SQLite snapshots, records all changes in `change_events`, and evaluates strict application eligibility.
-6. **Alert Delivery (`telegram_notifier.py`):** Formats HTML messages with IST timestamps and direct portal links (`https://vtu.internyet.in/internships/{slug}`), enforcing cross-trigger deduplication (`internship_eligible:{id}:period:{n}`); confirmed failures retry while eligible, ambiguous sends require review.
+1. **Baseline:** initialize or resume a checkpointed scan of company and internship feeds. Existing eligible listings are quietly seeded rather than replayed as new alerts.
+2. **Schedule:** maintain durable tasks for recent pages, older pages, retries and company-scoped follow-ups.
+3. **Admit requests:** enforce one shared rolling request budget, pacing and cooldown before dispatch.
+4. **Fetch and normalize:** validate JSON and pagination, normalize company and internship records, and reject mismatched scoped results.
+5. **Detect changes:** compare observed records with the local snapshot; persist changes and task continuation transactionally, protecting newer observations from out-of-order results.
+6. **Evaluate eligibility:** apply type, fee, deadline, company scrutiny, publication and application rules. Missing or unverifiable information remains unknown rather than being inferred.
+7. **Deliver:** queue eligible openings in persistent delivery state, process pending notifications and record their outcomes. Relevant company changes can also schedule further listing reconciliation.
 
----
+### Eligibility and alerting
 
-## Eligibility & Notification Rules
+The monitor is designed for the portal's **Free** and **Stipend** categories. Paid categories, known positive-fee inconsistencies, expired listings (when configured), known disabled applications, companies under scrutiny or confirmed non-published companies are excluded. Unknown company scrutiny blocks notification; other missing fields may be reported as unverified when policy permits.
 
-**Telegram alerts are sent ONLY when:**
-1. A new `Free` internship is published and its company is confirmed not under scrutiny.
-2. A new `Stipend` internship is published and its company is confirmed not under scrutiny.
-3. An existing company restores scrutiny, publication or application eligibility and has newly eligible `Free`/`Stipend` internships (consolidated alert).
-4. An existing internship transitions from ineligible to eligible based on verified API fields (e.g., fee reduced to `0`, type changes, company restoration or an expired deadline extended). Each legitimate reopening starts a new period.
+New eligible listings and verified transitions from ineligible to eligible can produce alerts. A company approval or count change may trigger a scoped refresh, but a company approval alone is not evidence that an internship is currently open.
 
-**Suppressed from Telegram (still saved in SQLite `change_events` and logs):**
-- `Paid` and `Paid & Stipend` internships
-- Positive-fee inconsistencies on `Free`/`Stipend` listings (logged as warnings)
-- Expired deadlines or `company.is_application_enabled = false`
-- `Published -> Re-submitted`, companies entering scrutiny, or companies with 0 eligible internships
-- Company internship count changes and generic metadata updates (`work_mode`, `duration`, etc.)
+## Adaptive scheduling and company-specific reconciliation
 
----
+| Version | Scheduling approach |
+| --- | --- |
+| **V1** | Fixed-interval incremental polling and rolling reconciliation with persistent page cursors |
+| **V2** | Durable priority/recent/background/retry tasks with global admission, bounded concurrency and event-driven processing |
+| **V2.1** | Evidence-aware company coverage, bounded cold-start prioritization, adaptive revisit ordering and balanced background/scoped work |
 
-## Installation & Configuration
+V2.1 prioritizes company pages during initialization where blocked companies and unchecked pages present a discovery risk. It preserves reserved scheduling opportunities for internship feeds, retries and company-specific work. After initial coverage, scheduling favors observed page age and bounded revisits to pages with known blocked companies.
 
-### Prerequisites
-- Windows PowerShell (or Linux/macOS shell)
-- Python **3.12+**
+Legacy pagination cursors and partial sweep records are initialization hints only. Company-page mappings are based on actual observations, not inferred from IDs or cursors. Changes in pagination topology invalidate stale hints where appropriate.
 
-### Setup (Windows PowerShell)
+Company restoration, relevant status changes, increased internship counts or newly discovered listings can produce coalesced company reconciliation intents. The scheduler refreshes listings through the company-scoped internship endpoint, with bounded task capacity, pagination batches and cooldown. The same global request controller applies to normal, scoped and retry work.
+
+Implementation: [adaptive scheduler](vtu_tracker/v21.py), [coordinator](vtu_tracker/v2.py) and [persistent state](vtu_tracker/v2_state.py).
+
+## SQLite persistence and change detection
+
+SQLite runs in write-ahead logging (WAL) mode. Transactions group record updates, change events, eligibility observations and page-task continuation to help preserve consistency across failures.
+
+| State | Purpose |
+| --- | --- |
+| Company and internship records | Latest normalized observations and record details |
+| Monitoring runs and change events | Audit trail of ingestion and observed changes |
+| Eligibility periods and notifications | Durable opening state, pending delivery and deduplication |
+| Portal, coverage and freshness state | Pagination metadata, reconciliation hints and conservative freshness tracking |
+| V2 tasks, attempts and company-page evidence | Scheduling, rate admission, retries, observed associations and recovery |
+
+A missing record on one page or partial sweep does not prove that the internship has been removed. The monitor retains historical records and distinguishes incomplete observations from verified changes.
+
+## Reliability, rate limiting and deduplication
+
+- **Global admission:** the live V2/V2.1 compatibility profile allows at most 25 attempts per rolling 300-second window, or a stricter configured limit/window. In-flight requests remain charged through completion plus the rolling window. Every GET, including retries and company-scoped requests, uses this controller.
+- **Pacing and access safeguards:** minimum wire spacing, jitter, request timeouts, remaining-quota reserve, HTTP `429` / `Retry-After` handling and exponential backoff. HTTP access restrictions, redirects or unexpected non-JSON success responses halt V2 monitoring rather than attempting bypasses.
+- **Durable recovery:** interrupted tasks return to the ready queue; persisted request attempts, scheduling state and cooldown survive restart. A process lock protects the database from competing monitor processes.
+- **Eligibility-based deduplication:** each verified eligible opening gets a numbered period. The same internship and period share a dedupe key regardless of which ingestion path observed it. A legitimate reopening may create another period.
+- **Delivery safety:** confirmed delivery failures can be retried while eligible. Ambiguous or interrupted sends are retained as uncertain and are not automatically replayed. External exactly-once delivery is not guaranteed.
+- **Offline upgrades:** additive migration commands, a SQLite snapshot utility and isolated migration/rollback verification tools support guarded upgrades. Migration must never run alongside an active monitor.
+
+## Benchmark results
+
+### One-hour simulated compatibility workload
+
+The following results use identical deterministic mocked API workloads with the same **288 requests** per simulated hour. They compare scheduling and notification-processing behavior, not live portal or Telegram performance.
+
+| Metric | V1 | V2 | V2.1 |
+| --- | ---: | ---: | ---: |
+| Requests per simulated hour | 288 | 288 | 288 |
+| Unique pages covered | 115/132 | 132/132 | 132/132 |
+| Opportunities detected | 5/9 | 9/9 | 9/9 |
+| Company approval discovery (scenario latency) | 633.65 s | 1,990.66 s | 451.40 s |
+| Median mock notification processing | 31.50 s | 0.05 s | 0.05 s |
+| Automated tests at each development checkpoint | 76 | 110 | 138 |
+
+In the original simulated company-approval scenario, V2.1 reduced discovery latency relative to both earlier versions while preserving request count and full page coverage. Individual opportunity latencies vary; the result does not imply that every event will be discovered faster.
+
+### Six-hour simulated sustained workloads
+
+Two V2.1 simulations used one worker, mocked API/Telegram responses, injected network/rate-limit failures and interrupted-task recovery.
+
+| Metric | 24 requests/5 min cap | 25 requests/5 min cap |
+| --- | ---: | ---: |
+| Unique pages covered | 134/134 | 134/134 |
+| Simulated opportunities detected | 33/33 | 33/33 |
+| Total requests | 1,693 | 1,763 |
+| Maximum rolling five-minute attempts | 24 | 25 |
+| Duplicate mock notifications | 0 | 0 |
+| Injected failures recovered | 3/3 | 3/3 |
+
+These are simulated results, not six hours of production uptime. The 0.05-second notification metric measures mocked detection-to-receipt processing, **not actual Telegram delivery time**. There is no guaranteed detection latency, page coverage or notification rate for the live portal.
+
+The benchmark harness is included in [scripts/benchmark_v21.py](scripts/benchmark_v21.py). Results can be reproduced locally without sending live API or Telegram requests:
 
 ```powershell
-cd path\to\vtu-internship-tracker
+python -B -m scripts.benchmark_v21 --suite original
+python -B -m scripts.benchmark_v21 --suite sustained
+```
+
+## Installation and configuration
+
+### Quick start — offline development
+
+Use Python 3.12+ in a fresh development directory. The following example checks out the V2.1 review branch, not the existing production version.
+
+```powershell
+git clone --branch release/v2.1 https://github.com/atentpulse/vtu-internship-tracker.git
+cd vtu-internship-tracker
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-Copy-Item .env.example .env
+python -m pip install -r requirements.txt
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Edit `.env` and add your Telegram credentials:
-- `TELEGRAM_BOT_TOKEN` (from `@BotFather`)
-- `TELEGRAM_CHAT_ID` (from `https://api.telegram.org/bot<TOKEN>/getUpdates` or `@userinfobot`)
+Edit the local `.env` before any live operation. Recommended example settings start with notifications disabled and no bot credentials:
 
-All verified public endpoints, server-side `Free`/`Stipend` filters, 5-minute polling (`POLL_INTERVAL_SECONDS=300`), and December 31, 2026 cutoff (`MONITORING_END_DATE=2026-12-31`) work out of the box from [.env.example](.env.example).
+```dotenv
+VTU_AUTH_MODE=public
+SQLITE_DB_PATH=./data/vtu_tracker.db
+LOG_FILE_PATH=./logs/vtu_tracker.log
+TELEGRAM_ENABLED=false
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+POLL_INTERVAL_SECONDS=300
+MAX_REQUESTS_PER_RUN=25
+REQUEST_DELAY_SECONDS=1.5
+REQUEST_JITTER_SECONDS=0.5
+RATE_LIMIT_RESERVE_REMAINING=15
+ALLOWED_INTERNSHIP_TYPES=Free,Stipend
+FILTER_EXCLUDE_EXPIRED=true
+FILTER_EXCLUDE_APPLIED=true
+MONITORING_END_DATE=2026-12-31
+```
 
----
+See the tracked [configuration example](.env.example) for supported variables. Keep `.env`, database files, logs, browser sessions and credentials out of Git. To enable alerts, configure your own bot token and destination locally and explicitly enable Telegram.
 
-## CLI Command Reference
+Run the offline tests and benchmarks before considering live monitoring.
 
-| Command | Description |
+### Optional local monitoring
+
+The following CLI commands are for an authorized, separate local development database, **not instructions to upgrade the AWS service**. Follow the portal's access policies, do not increase the request budget, and never run multiple trackers against the same database.
+
+| Command | Purpose |
 | --- | --- |
-| `python -m vtu_tracker test-telegram` | Send a test Telegram alert to verify bot credentials. |
-| `python -m vtu_tracker baseline` | Build or resume the SQLite baseline sequentially without alert floods (`--reset` to rebuild). |
-| `python -m vtu_tracker status` | Display SQLite company/scrutiny counts, `Free`/`Stipend` breakdowns, listing orders, and last run status (no API calls). |
-| `python -m vtu_tracker once` | Execute a single monitoring cycle (incremental + reconciliation). |
-| `python -m vtu_tracker migrate --confirm-stopped` | Offline additive upgrade and quiet eligibility seeding; stop the previous monitor and back up SQLite first. |
-| `python -m vtu_tracker run` | Start continuous 5-minute start-to-start monitoring loop until `Ctrl+C`, access restriction, or past `MONITORING_END_DATE`. |
-| `python -m vtu_tracker login` | Optional legacy helper (only when `VTU_AUTH_MODE=playwright`). |
+| `python -m vtu_tracker baseline` | Initialize/resume a new local baseline; may require multiple sessions |
+| `python -m vtu_tracker status` | Read local baseline/database status without API calls |
+| `python -m vtu_tracker migrate --confirm-stopped` | With the monitor stopped and backup verified, initialize legacy eligibility state if required |
+| `python -m vtu_tracker migrate-v21 --confirm-stopped` | Explicit offline additive V2.1 migration; requires completed baseline and initialized eligibility state |
+| `python -m vtu_tracker status-v21` | Inspect local scheduler, request, coverage, cooldown and delivery diagnostics without API calls |
+| `python -m vtu_tracker run-v21 --concurrency 1` | Opt into V2.1 compatibility-mode monitoring after appropriate validation |
+| `python -m vtu_tracker run` | Legacy V1 monitoring command |
 
-Pass `--env-file <path>` before the subcommand to load a custom `.env` file.
+V2 and V2.1 do not automatically repeat the baseline or migrate an existing database on startup. Verify a consistent SQLite backup before any migration. The configured monitoring end date is enforced by scheduled monitoring; the current example stops after December 31, 2026.
 
----
+## Automated testing
 
-## Reliability upgrade (approval required)
+The latest verified full release run passed **138 tests**, preserving the earlier 110-test V2 checkpoint, including all 76 V1 reliability tests.
 
-The updated code is prepared and verified offline. See [Reliability Deployment & Rollback](docs/RELIABILITY_DEPLOYMENT.md) for audit findings, safe backup, migration and rollback. Never apply the new schema while the old monitor runs. The updated scheduler logs drift and duration; full stable pagination sweeps produce conservative stale-listing diagnostics without deleting records.
-
-## Example Notifications (Fictional Data)
-
-### New Stipend Internship
-```text
-NEW STIPEND INTERNSHIP
-Company: Example Analytics Pvt Ltd
-Role: Data Engineering Intern
-Type: Stipend
-Stipend: 18000
-Fee: 0 (No fee)
-Location: Bengaluru | Mode: Hybrid
-Deadline: 2026-12-31
-Listed positions: Unknown (seat availability unknown)
-Eligibility: Confirmed (Not under scrutiny, Published, Applications enabled); Unknown (applied history unknown, remaining seats unknown)
-Detected: 2026-12-26 15:45:10 IST
-Apply link: https://vtu.internyet.in/internships/9999-data-engineering-intern
+```powershell
+python -B -m pytest -q -p no:cacheprovider
 ```
 
-### Consolidated Company Scrutiny Clearance
-```text
-COMPANY CLEARED SCRUTINY — ELIGIBLE INTERNSHIPS
-Company: Sample AI Systems
-Status: Published | Scrutiny: Not under scrutiny
-Eligible internships found: 2
-Detected: 2026-12-26 15:50:00 IST
-Note: Remaining seat availability is unknown; verify on portal before applying.
+The tests use isolated SQLite fixtures and mocked external interfaces. Coverage includes:
 
-1. Applied Python Intern (Free)
-   Fee: 0 (No fee) | Deadline: 2026-12-31
-   Location: Mysuru | Mode: Remote
-   Link: https://vtu.internyet.in/internships/8888-applied-python-intern
+- API parsing, filters, company linkage and eligibility transitions.
+- Request pacing, rolling budgets, task fairness, page topology and out-of-order responses.
+- Company-scoped reconciliation, duplicate suppression and uncertain delivery handling.
+- Restart/cooldown recovery, graceful shutdown, additive migration and WAL-consistent backup verification.
 
-2. LLM Evaluation Intern (Stipend)
-   Stipend: 20000
-   Fee: Unverified (not specified) | Deadline: 2026-12-31
-   Location: Bengaluru | Mode: Onsite
-   Link: https://vtu.internyet.in/internships/8888-llm-evaluation-intern
-```
+See [V2 tests](tests/test_v2.py) and [V2.1 tests](tests/test_v21.py). The test count is the verified development checkpoint, not a claim of live production monitoring.
 
----
+## Current deployment status
 
-## Verified Metrics & Performance
+| Version | Status |
+| --- | --- |
+| V1 | Deployed on AWS; existing production monitoring path |
+| V2 | Intermediate implementation, verified in isolation |
+| V2.1 | Release candidate; isolated validation complete, production cutover pending |
 
-### Measured Results (Observed in Production & Tests)
-- **Baseline corpus:** `1,048` Free & Stipend internships (`762` Free, `286` Stipend) and `1,332` companies (`939` under scrutiny at baseline) collected across `133` baseline pages (`43` Free + `16` Stipend + `74` Companies).
-- **Automated tests:** `76` passing automated tests, including all 42 legacy tests (`pytest -v`); new release not deployed.
-- **Normal monitoring cycle:** `24` sequential requests (`9` incremental + `15` reconciliation) executed in `54` seconds in legacy live monitoring. Updated scheduling targets `300` seconds start-to-start (offline verified).
-- **API rate limit:** Measured `300` requests per `60`-second window (`X-RateLimit-Limit: 300`, `X-RateLimit-Remaining` resets after `60s`).
-- **Telegram delivery:** Live notification delivery verified.
+No V2.1 production performance or delivery figures are claimed. Production cutover requires the latest authorized production snapshot, migration compatibility verification, confirmation of effective configuration, and explicit deployment approval. The existing V1 service should remain in use until those gates pass.
 
-### Estimated Detection Latencies (Derived from API Ordering)
-- **New Free/Stipend internships & new companies (pages 1–3):** ~`5–6` minutes (based on verified `newest_first` order and 5-minute polling).
-- **Scrutiny clearance on recent companies (pages 1–3):** ~`5–6` minutes.
-- **Scrutiny clearance on older companies (pages 4–74):** ~`15–18` minutes average, ~`30–35` minutes worst-case (`71` older pages swept at `12` pages per 5-minute cycle). *Ten-minute detection is not guaranteed for older companies.*
+## Known limitations
 
----
+- Discovery is bounded by the shared request budget, page count, network conditions and upstream rate limits. Older-page changes may be detected much later than recent listings, and no detection deadline is guaranteed.
+- Accessible feeds do not provide a guaranteed complete stream of every listing update. Pagination can move records between pages; partial-page absence is not proof of deletion.
+- Remaining seat capacity is not exposed as a reliable field. Listed positions, where available, are not remaining seats.
+- Public access does not reliably indicate an individual student's application history. Missing fee, deadline or company fields may remain unverified; users must check the portal themselves.
+- Telegram, network or portal failures can delay or prevent alerts. Uncertain delivery outcomes are not automatically resent to avoid potential duplicates.
+- V2.1 production behavior, resource usage and migration compatibility remain unverified against the current AWS state.
 
-## Security Considerations & Responsible API Usage
+## Independent project disclaimer
 
-- **No Secrets in Git:** `.env`, SQLite `.db`/`.wal`/`.shm` files, logs (`logs/`, `*.log*`), virtual environments, and browser session directories are excluded via [.gitignore](.gitignore).
-- **Log Redaction:** [logging_setup.py](vtu_tracker/logging_setup.py) masks Bearer tokens, cookies, auth headers, and Telegram bot tokens (`bot[REDACTED]`).
-- **Polite Traffic:** Respects `vtuapi.internyet.in/robots.txt` (`User-agent: *`, empty `Disallow:`), sequential `1.5s` + jitter delays, `X-RateLimit-Remaining <= 15` reserve pauses, `HTTP 429` `Retry-After`, and immediate halt on `401`/`403`/`451`.
+This is an independent educational and engineering project. It is not affiliated with, endorsed by or maintained by Visvesvaraya Technological University (VTU) or the internship portal operator.
 
----
-
-## Known Limitations
-
-- **No `updated_at` or Scrutiny Filter in Portal API:** Because `/companies` orders strictly by `id` DESC (with `id=506` pinned first) and exposes no `updated_at` or `is_under_scrutiny` filter, older-company scrutiny clearance requires rolling reconciliation (~30–35 minutes worst-case) rather than instant single-page lookup.
-- **Unknown Application History in Public Mode:** Unauthenticated API responses return `internship_applied: false` regardless of personal application state, so the tracker treats `internship_applied` as `None` (unknown) in `public` mode.
-- **Unknown Remaining Seats:** The portal API does not expose remaining seat availability (`total_positions` is often `null` and represents listed capacity, never remaining seats).
-
----
-
-## Future Improvements
-
-- Windows Task Scheduler / systemd service wrapper templates for unattended startup.
-- Optional SQLite summary digest export (CSV/Markdown) of active eligible internships.
-- Webhook or Slack notifier adapter alongside Telegram.
-
----
-
-## Detailed Documentation
-
-- [Architecture Overview](docs/ARCHITECTURE.md)
-- [API Reference](docs/API_REFERENCE.md)
-- [Database Schema](docs/DATABASE_SCHEMA.md)
-- [Monitoring Strategy](docs/MONITORING_STRATEGY.md)
-- [Testing Guide](docs/TESTING.md)
-- [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Project Handover](PROJECT_HANDOVER.md)
-- [Changelog](CHANGELOG.md)
+The tracker monitors publicly accessible information through read-only requests. It does not submit applications, bypass authentication or access restrictions, guarantee eligibility, or determine seat availability. Always verify the listing and application requirements directly on the official portal.

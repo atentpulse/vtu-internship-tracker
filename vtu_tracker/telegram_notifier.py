@@ -412,11 +412,13 @@ class TelegramNotifier:
             sent += send(chunk)
         return sent
 
-    def deliver_pending(self) -> int:
+    def deliver_pending(self, *, only: Optional[set[tuple[int, int]]] = None) -> int:
         """One attempt per pending period per cycle; recheck eligibility before sending."""
         sent = 0
         groups = {}
         for state in self.db.pending_eligibilities():
+            if only is not None and (state["internship_id"], state["period"]) not in only:
+                continue
             rec = self.db.get_internship(state["internship_id"])
             if rec is None:
                 continue
