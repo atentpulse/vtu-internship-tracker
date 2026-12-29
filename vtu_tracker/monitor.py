@@ -1058,6 +1058,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-telegram", help="Send a test Telegram message")
     migrate_p = sub.add_parser("migrate", help="Offline eligibility migration (stop legacy tracker first)")
     migrate_p.add_argument("--confirm-stopped", action="store_true", help="Confirm the legacy tracker is stopped and backup verified")
+    migrate_v2 = sub.add_parser("migrate-v2", help="Explicit offline additive V2 migration")
+    migrate_v2.add_argument("--confirm-stopped", action="store_true")
+    run_v2 = sub.add_parser("run-v2", help="Opt-in public V2 monitor (compatibility rate only)")
+    run_v2.add_argument("--concurrency", type=int, choices=(1, 2), default=1)
+    sub.add_parser("status-v2", help="Read-only V2 scheduling and request diagnostics")
+    migrate_v21 = sub.add_parser("migrate-v21", help="Explicit offline additive V2.1 migration")
+    migrate_v21.add_argument("--confirm-stopped", action="store_true")
+    run_v21 = sub.add_parser("run-v21", help="Opt-in public V2.1 adaptive monitor (compatibility rate only)")
+    run_v21.add_argument("--concurrency", type=int, choices=(1, 2), default=1)
+    sub.add_parser("status-v21", help="Read-only V2.1 diagnostics")
     return parser
 
 
@@ -1066,16 +1076,38 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     config = TrackerConfig.from_env(args.env_file)
+    if args.command in {"status-v2","status-v21"}:
+        import json
+        from vtu_tracker.v2_state import diagnostics
+        if args.command == "status-v21":
+            from vtu_tracker.v21 import status as diagnostics
+        with Database(config.sqlite_db_path, readonly=True) as db:
+            print(json.dumps(diagnostics(db), indent=2, sort_keys=True))
+        return 0
     if args.command == "status":
         with Database(config.sqlite_db_path, readonly=True) as db:
             return cmd_status(config, db)
-    if args.command == "migrate":
+    if args.command in {"migrate", "migrate-v2", "migrate-v21"}:
         if not args.confirm_stopped:
-            print("Stop the legacy tracker, verify the backup, then use migrate --confirm-stopped.", file=sys.stderr)
+            print("Stop the tracker, verify the backup, then explicitly confirm the offline migration.", file=sys.stderr)
             return 1
         with Database(config.sqlite_db_path, readonly=True) as existing:
             if not existing.get_state("baseline_completed", False):
                 logger.error("Migration requires an existing completed baseline.")
+                return 1
+            if args.command in {"migrate-v2","migrate-v21"} and not existing.get_state("eligibility_periods_initialized", False):
+                print("Complete the existing eligibility migration first.", file=sys.stderr)
+                return 1
+    elif args.command in {"run-v2","run-v21"}:
+        if not config.sqlite_db_path.exists() or config.auth_mode != "public":
+            print("V2 requires an existing migrated database and public access mode.", file=sys.stderr)
+            return 1
+        with Database(config.sqlite_db_path, readonly=True) as existing:
+            if existing.get_state("v2_schema_version") != 1 or not existing.get_state("baseline_completed", False):
+                print("V2 migration required; no monitoring or migration performed.", file=sys.stderr)
+                return 1
+            if args.command == "run-v21" and existing.get_state("v21_schema_version") != 1:
+                print("V2.1 migration required; no monitoring or migration performed.", file=sys.stderr)
                 return 1
     elif config.sqlite_db_path.exists():
         # A legacy process has no singleton lock. Never implicitly migrate its
@@ -1091,6 +1123,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     setup_logging(config.log_level, config.log_file_path)
 
     with tracker_lock(config.sqlite_db_path), Database(config.sqlite_db_path) as db:
+        if args.command in {"migrate-v2","migrate-v21"}:
+            from vtu_tracker.v2_state import migrate
+            if args.command == "migrate-v21":
+                from vtu_tracker.v21 import migrate
+            migrate(db)
+            check = db._conn.execute("PRAGMA integrity_check").fetchone()[0]
+            fk = db._conn.execute("PRAGMA foreign_key_check").fetchall()
+            logger.info("Offline %s: integrity=%s foreign_key_violations=%d", args.command, check, len(fk))
+            return 0 if check == "ok" and not fk else 1
         if args.command == "migrate":
             seeded = seed_existing_eligibility(db, config)
             check = db._conn.execute("PRAGMA quick_check").fetchone()[0]
@@ -1111,6 +1152,13 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         shutdown = GracefulShutdown()
         shutdown.install()
+
+        if args.command in {"run-v2","run-v21"}:
+            from vtu_tracker.v2 import Coordinator
+            if args.command == "run-v21":
+                from vtu_tracker.v21 import AdaptiveCoordinator as Coordinator
+            from vtu_tracker.v2_state import Settings
+            return Coordinator(config, db, notifier, Settings(concurrency=args.concurrency)).run(shutdown)
 
         if args.command == "baseline":
             with PortalApiClient(config) as client:
